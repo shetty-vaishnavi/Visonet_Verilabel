@@ -359,7 +359,7 @@ class DatabaseManager:
         """Creates a new user account with username (>=3 chars) and password (>=6 chars)."""
         clean_username = (username or name or "").strip()
         if len(clean_username) < 3:
-            raise ValueError("Username must be at least 3 characters.")
+            raise ValueError("Username / Email must be at least 3 characters.")
         if len(password or "") < 6:
             raise ValueError("Password must be at least 6 characters.")
 
@@ -373,7 +373,19 @@ class DatabaseManager:
             if existing_name:
                 raise ValueError("An account with this username already exists.")
 
+            existing_ident_email = (
+                session.query(User)
+                .filter(User.email == clean_username.lower())
+                .first()
+            )
+            if existing_ident_email:
+                raise ValueError("An account with this username or email already exists.")
+
             clean_email = (email or "").strip().lower()
+            if not clean_email and " " not in clean_username and "@" in clean_username:
+                local_part, _, domain_part = clean_username.partition("@")
+                if local_part and "." in domain_part:
+                    clean_email = clean_username.lower()
             if clean_email:
                 existing_email = session.query(User).filter(User.email == clean_email).first()
                 if existing_email:
@@ -424,6 +436,33 @@ class DatabaseManager:
                 if cand.password_hash == target_hash:
                     return self._serialize_user(cand)
             return None
+        finally:
+            session.close()
+
+    def reset_user_password(self, identifier: str, new_password: str) -> Optional[Dict[str, Any]]:
+        """Resets the password hash in SQLite for an existing user found by username or email."""
+        ident = (identifier or "").strip()
+        if not ident:
+            raise ValueError("Username is required.")
+        if len(new_password or "") < 6:
+            raise ValueError("New password must be at least 6 characters.")
+
+        ident_lower = ident.lower()
+        session = self.get_session()
+        try:
+            user = session.query(User).filter(User.email == ident_lower).first()
+            if not user:
+                user = session.query(User).filter(func.lower(User.name) == ident_lower).first()
+            if not user:
+                return None
+
+            user.password_hash = self._hash_password(new_password)
+            session.commit()
+            session.refresh(user)
+            return self._serialize_user(user)
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 

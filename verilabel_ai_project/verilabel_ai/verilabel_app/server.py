@@ -87,9 +87,14 @@ class RegisterRequest(BaseModel):
     role: Optional[str] = "Regulatory Auditor"
     organization: Optional[str] = ""
     password: str
+    confirm_password: Optional[str] = None
 
 class GoogleExchangeRequest(BaseModel):
     code: str
+
+class ResetPasswordRequest(BaseModel):
+    username: str
+    new_password: str
 
 class HumanReviewRequest(BaseModel):
     validation_id: int
@@ -244,20 +249,9 @@ def image_to_base64(image_np: np.ndarray) -> str:
 # ==============================================================================
 
 @app.get("/", response_class=HTMLResponse)
-async def landing_page(request: Request):
-    """Opens the Sign In portal by default, or Dashboard if already signed in."""
-    if _get_current_user(request):
-        return RedirectResponse(url="/dashboard", status_code=302)
-    return RedirectResponse(url="/login", status_code=302)
-
-@app.get("/home", response_class=HTMLResponse)
-async def home_overview_page(request: Request):
-    """Serves the optional VeriLabel AI overview landing page."""
-    return templates.TemplateResponse(request=request, name="index.html", context={"title": "VeriLabel AI — Label Smarter. Comply Better."})
-
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request):
-    """Serves the login page or redirects authenticated users straight to dashboard."""
+    """Opens the Sign In Light Portal directly at / or /login (redirects to /dashboard if signed in)."""
     if _get_current_user(request):
         return RedirectResponse(url="/dashboard", status_code=302)
     resp = templates.TemplateResponse(
@@ -267,6 +261,11 @@ async def login_page(request: Request):
     )
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
     return resp
+
+@app.get("/home", response_class=HTMLResponse)
+async def landing_page(request: Request):
+    """Optional overview landing page."""
+    return templates.TemplateResponse(request=request, name="index.html", context={"title": "VeriLabel AI — Label Smarter. Comply Better."})
 
 @app.get("/register", response_class=HTMLResponse)
 async def register_page(request: Request):
@@ -393,8 +392,13 @@ async def api_login(req: LoginRequest):
 
 @app.post("/api/auth/register")
 async def api_register(req: RegisterRequest):
-    """Registers a new account using username (>=3 chars) and password (>=6 chars)."""
+    """Registers a new account using username/email (>=3 chars) and password (>=6 chars)."""
     try:
+        if req.confirm_password is not None and req.confirm_password != req.password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Passwords do not match.",
+            )
         user = pipeline.db.create_user(
             username=req.username or req.name,
             email=req.email,
@@ -405,11 +409,37 @@ async def api_register(req: RegisterRequest):
         resp = JSONResponse({"status": "success", "user": user})
         _set_session_cookie(resp, user)
         return resp
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
         logger.error(f"Registration error: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to create auditor account.")
+
+
+@app.post("/api/auth/reset-password")
+async def api_reset_password(req: ResetPasswordRequest):
+    """Resets password in SQLite for an existing user found by username or email."""
+    try:
+        user = pipeline.db.reset_user_password(req.username, req.new_password)
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No account found with that username.",
+            )
+        return {
+            "status": "success",
+            "username": user["username"],
+            "message": f"Password updated for {user['username']}. Sign in with your new password.",
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Password reset error: {e}")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to reset password.")
 
 
 @app.get("/api/auth/google/status")
