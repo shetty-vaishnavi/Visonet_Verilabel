@@ -36,11 +36,13 @@ class HumanReviewRequest(BaseModel):
 @app.get("/api/v1/health")
 def health_check():
     """Health check endpoint."""
+    db_status = pipeline.db.check_connection()
     return {
         "status": "healthy",
         "service": "VeriLabel AI Compliance Platform",
         "ocr_engine": pipeline.ocr_engine.__class__.__name__,
-        "database": str(pipeline.config.db_path)
+        "database_backend": db_status["backend"],
+        "database_connected": db_status["connected"],
     }
 
 

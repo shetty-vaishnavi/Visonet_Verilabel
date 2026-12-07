@@ -1,10 +1,25 @@
-﻿services:
+databases:
+  - name: verilabel-db
+    databaseName: verilabel
+    user: verilabel
+    plan: free
+
+services:
   - type: web
     name: verilabel-ai
     runtime: python
+    plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: cd verilabel_ai_project/verilabel_ai/verilabel_app && uvicorn server:app --host 0.0.0.0 --port $PORT
+    startCommand: cd verilabel_ai_project/verilabel_ai/verilabel_app && uvicorn server:app --host 0.0.0.0 --port $PORT --proxy-headers
+    healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
-        value: 3.11.0
-    plan: free
+        value: 3.11.11
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: verilabel-db
+          property: connectionString
+      - key: VERILABEL_SESSION_SECRET
+        generateValue: true

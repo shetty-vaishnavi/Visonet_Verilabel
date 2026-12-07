@@ -25,6 +25,15 @@ os.chdir(str(APP_DIR))
 import uvicorn
 
 def main():
+    port = int(os.environ.get("PORT", "8000"))
+    is_cloud = bool(
+        os.environ.get("PORT", "").strip()
+        or os.environ.get("RENDER", "").strip()
+        or os.environ.get("RENDER_SERVICE_ID", "").strip()
+    )
+    host = os.environ.get("HOST", "0.0.0.0" if is_cloud else "127.0.0.1")
+    reload_enabled = not is_cloud
+
     print("=" * 80)
     print("   __      __        _ _           _           _        _   ")
     print("   \\ \\    / /       (_) |         | |   /\\    (_)      | |  ")
@@ -38,19 +47,18 @@ def main():
     print(" Motto: 'Label Smarter. Comply Better.'")
     print("=" * 80)
     print("\n[+] Initializing backend pipelines & database...")
-    print("[+] Pre-seeded Demo Auditor Credentials:")
-    print("    • Dr. Sarah Jenkins (Lead RA Auditor)    : sarah.jenkins@brahmastra.medtech | Pass: Auditor@2026")
-    print("    • Alex Chen (QA Inspection Specialist)  : alex.chen@gitam.edu              | Pass: Auditor@2026")
-    print("    • Marcus Vance (Senior Compliance Off.) : marcus.vance@fda-review.org      | Pass: Auditor@2026")
-    print("\n[+] Web Application Endpoints:")
-    print("    • Landing Page      : http://localhost:8000/")
-    print("    • Auditor Sign In   : http://localhost:8000/login")
-    print("    • Registration      : http://localhost:8000/register")
-    print("    • Audit Console     : http://localhost:8000/dashboard")
-    print("\n[+] Starting server on http://127.0.0.1:8000 (Press Ctrl+C to stop)...")
+    print("[+] Register an account via /register or sign in at /login.")
+    print(f"[+] Starting server on http://{host}:{port} ...")
     print("=" * 80 + "\n")
 
-    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run(
+        "server:app",
+        host=host,
+        port=port,
+        reload=reload_enabled,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+    )
 
 if __name__ == "__main__":
     main()

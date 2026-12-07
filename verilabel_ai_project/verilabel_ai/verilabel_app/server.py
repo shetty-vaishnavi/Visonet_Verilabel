@@ -36,8 +36,11 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from verilabel.pipeline import VeriLabelPipeline, PipelineResult
-from verilabel.config import AppConfig, DATABASE_PATH, SAMPLE_DATA_DIR
+from verilabel.config import AppConfig, DATABASE_PATH, SAMPLE_DATA_DIR, is_render_environment
+from verilabel.exceptions import DatabaseError
 from verilabel.database.models import ProductReference, HumanReview, ValidationRun, LabelUpload
 from verilabel.modules.vision.symbol_detector import ISO_SYMBOL_METADATA
 from verilabel.modules.reporting.generator import ReportGenerator
@@ -126,14 +129,23 @@ PROTECTED_API_PREFIXES = (
 
 
 def _get_session_secret() -> bytes:
-    """Returns persistent HMAC signing key from env or runtime uploads/.session_secret."""
+    """Returns persistent HMAC signing key from environment variables (or local file outside Render)."""
     global _SESSION_SECRET
     if _SESSION_SECRET is not None:
         return _SESSION_SECRET
 
-    env_secret = os.environ.get("VERILABEL_SESSION_SECRET", "").strip()
-    if env_secret:
-        _SESSION_SECRET = env_secret.encode("utf-8")
+    for env_name in ("VERILABEL_SESSION_SECRET", "SESSION_SECRET", "SECRET_KEY"):
+        env_secret = os.environ.get(env_name, "").strip()
+        if env_secret:
+            _SESSION_SECRET = env_secret.encode("utf-8")
+            return _SESSION_SECRET
+
+    if is_render_environment():
+        logger.warning(
+            "VERILABEL_SESSION_SECRET / SESSION_SECRET is not set on Render. "
+            "Generating an ephemeral in-memory signing key; configure VERILABEL_SESSION_SECRET so active cookies persist across restarts."
+        )
+        _SESSION_SECRET = secrets.token_hex(32).encode("utf-8")
         return _SESSION_SECRET
 
     secret_file = UPLOADS_DIR / ".session_secret"
@@ -169,7 +181,7 @@ def _create_session_token(user: Dict[str, Any]) -> str:
 
 
 def _verify_session_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
-    """Validates HMAC signature, expiration, and SQLite user existence."""
+    """Validates HMAC signature, expiration, and persistent database user existence."""
     if not token or "." not in token:
         return None
     try:
@@ -199,7 +211,17 @@ def _get_current_user(request: Request) -> Optional[Dict[str, Any]]:
     return _verify_session_token(token)
 
 
-def _set_session_cookie(response: Response, user: Dict[str, Any]) -> None:
+def _is_https_request(request: Optional[Request]) -> bool:
+    """Detects HTTPS directly or behind Render's TLS reverse proxy."""
+    if request is None:
+        return False
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or forwarded_proto == "https"
+
+
+def _set_session_cookie(
+    response: Response, user: Dict[str, Any], request: Optional[Request] = None
+) -> None:
     """Attaches signed HTTP-only session cookie."""
     token = _create_session_token(user)
     response.set_cookie(
@@ -208,13 +230,39 @@ def _set_session_cookie(response: Response, user: Dict[str, Any]) -> None:
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
         samesite="lax",
+        secure=_is_https_request(request),
         path="/",
     )
 
 
-def _clear_session_cookie(response: Response) -> None:
+def _clear_session_cookie(response: Response, request: Optional[Request] = None) -> None:
     """Clears the session cookie on sign-out."""
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+    )
+
+
+@app.get("/health")
+@app.get("/api/health")
+async def health_check():
+    """Health check endpoint verifying live database connectivity for Render."""
+    try:
+        db_status = pipeline.db.check_connection()
+        return {
+            "status": "ok",
+            "database": db_status["backend"],
+            "connected": db_status["connected"],
+        }
+    except Exception as exc:
+        logger.error(f"Database health check failed: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database connection unavailable.",
+        )
 
 
 @app.middleware("http")
@@ -299,17 +347,17 @@ async def required_fields_page(request: Request):
     return templates.TemplateResponse(request=request, name="required_fields.html", context={"title": "Mandatory Packaging Fields Studio — VeriLabel AI"})
 
 @app.get("/logout", response_class=HTMLResponse)
-async def logout_redirect_page():
+async def logout_redirect_page(request: Request):
     """Clears session cookie and redirects immediately back to login."""
     resp = RedirectResponse(url="/login", status_code=302)
-    _clear_session_cookie(resp)
+    _clear_session_cookie(resp, request)
     return resp
 
 @app.get("/signout", response_class=HTMLResponse)
 async def signout_page(request: Request):
     """Clears session cookie and serves clean sign-out confirmation page."""
     resp = templates.TemplateResponse(request=request, name="signout.html", context={"title": "Signed Out — VeriLabel AI"})
-    _clear_session_cookie(resp)
+    _clear_session_cookie(resp, request)
     return resp
 
 @app.get("/flow", response_class=HTMLResponse)
@@ -363,15 +411,15 @@ async def api_get_session(request: Request):
 
 
 @app.post("/api/auth/logout")
-async def api_logout():
+async def api_logout(request: Request):
     """Clears the HTTP-only session cookie."""
     resp = JSONResponse({"status": "success", "authenticated": False})
-    _clear_session_cookie(resp)
+    _clear_session_cookie(resp, request)
     return resp
 
 
 @app.post("/api/auth/login")
-async def api_login(req: LoginRequest):
+async def api_login(req: LoginRequest, request: Request):
     """Authenticates a user by username or email and sets a signed HTTP-only session cookie."""
     identifier = (req.username or req.email or "").strip()
     if not identifier or not req.password:
@@ -379,19 +427,26 @@ async def api_login(req: LoginRequest):
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Username and password are required.",
         )
-    user = pipeline.db.authenticate_user(identifier, req.password)
+    try:
+        user = pipeline.db.authenticate_user(identifier, req.password)
+    except (DatabaseError, SQLAlchemyError) as e:
+        logger.error(f"Login database error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database temporarily unavailable. Please try again.",
+        )
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password.",
         )
     resp = JSONResponse({"status": "success", "user": user})
-    _set_session_cookie(resp, user)
+    _set_session_cookie(resp, user, request)
     return resp
 
 
 @app.post("/api/auth/register")
-async def api_register(req: RegisterRequest):
+async def api_register(req: RegisterRequest, request: Request):
     """Registers a new account using username/email (>=3 chars) and password (>=6 chars)."""
     try:
         if req.confirm_password is not None and req.confirm_password != req.password:
@@ -407,12 +462,20 @@ async def api_register(req: RegisterRequest):
             password=req.password,
         )
         resp = JSONResponse({"status": "success", "user": user})
-        _set_session_cookie(resp, user)
+        _set_session_cookie(resp, user, request)
         return resp
     except HTTPException:
         raise
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        msg = str(e)
+        code = status.HTTP_409_CONFLICT if "already exists" in msg.lower() else status.HTTP_400_BAD_REQUEST
+        raise HTTPException(status_code=code, detail=msg)
+    except (DatabaseError, SQLAlchemyError) as e:
+        logger.error(f"Registration database error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database temporarily unavailable. Please try again.",
+        )
     except Exception as e:
         logger.error(f"Registration error: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to create auditor account.")
@@ -420,7 +483,7 @@ async def api_register(req: RegisterRequest):
 
 @app.post("/api/auth/reset-password")
 async def api_reset_password(req: ResetPasswordRequest):
-    """Resets password in SQLite for an existing user found by username or email."""
+    """Resets password in the database for an existing user found by username or email."""
     try:
         user = pipeline.db.reset_user_password(req.username, req.new_password)
         if not user:
@@ -437,6 +500,12 @@ async def api_reset_password(req: ResetPasswordRequest):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except HTTPException:
         raise
+    except (DatabaseError, SQLAlchemyError) as e:
+        logger.error(f"Password reset database error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database temporarily unavailable. Please try again.",
+        )
     except Exception as e:
         logger.error(f"Password reset error: {e}")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to reset password.")
@@ -555,7 +624,7 @@ async def google_oauth_callback(
 
 
 @app.post("/api/auth/google/exchange")
-async def google_oauth_exchange(req: GoogleExchangeRequest):
+async def google_oauth_exchange(req: GoogleExchangeRequest, request: Request):
     """Exchanges a single-use OAuth handoff code for the authenticated user session payload."""
     _prune_google_oauth_stores()
     entry = _GOOGLE_OAUTH_CODES.pop((req.code or "").strip(), None)
@@ -565,7 +634,7 @@ async def google_oauth_exchange(req: GoogleExchangeRequest):
             detail="OAuth session code expired or invalid.",
         )
     resp = JSONResponse({"status": "success", "user": entry["user"]})
-    _set_session_cookie(resp, entry["user"])
+    _set_session_cookie(resp, entry["user"], request)
     return resp
 
 

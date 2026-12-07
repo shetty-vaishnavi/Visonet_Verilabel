@@ -13,6 +13,7 @@ Module 6: Report Generation & Presentation
 Module 7: SQLite Database & Audit Traceability
 """
 
+import os
 import time
 import logging
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from typing import Dict, Any, Optional, Union, List
 import numpy as np
 import pandas as pd
 
-from verilabel.config import AppConfig, config as default_config
+from verilabel.config import AppConfig, DATABASE_PATH, config as default_config, get_database_url
 from verilabel.exceptions import VeriLabelException, DocumentProcessingError
 from verilabel.core.document_processor import DocumentProcessor
 from verilabel.modules.ocr.base import BaseOCREngine, OCRResult
@@ -102,9 +103,19 @@ class VeriLabelPipeline:
         self.compliance_engine = ComplianceEngine(rules_file=self.config.rules_file)
 
         # 6. Database Manager (Module 7)
-        self.db = DatabaseManager(db_path=self.config.db_path)
+        custom_db_path = (
+            self.config.db_path
+            if (self.config.db_path is not None and self.config.db_path != DATABASE_PATH)
+            else None
+        )
+        env_or_cfg_url = (getattr(self.config, "database_url", "") or "").strip() or get_database_url()
+        if custom_db_path is not None:
+            self.db = DatabaseManager(db_path=custom_db_path)
+        elif env_or_cfg_url:
+            self.db = DatabaseManager(db_url=env_or_cfg_url)
+        else:
+            self.db = DatabaseManager(db_path=self.config.db_path)
         self.db.seed_demo_products()
-        self.db.seed_default_users()
 
     def process_label(
         self,

@@ -1,4 +1,4 @@
-﻿# Force LF line endings for shell scripts on all platforms
+# Force LF line endings for shell scripts and Render config on all platforms
 *.sh text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf

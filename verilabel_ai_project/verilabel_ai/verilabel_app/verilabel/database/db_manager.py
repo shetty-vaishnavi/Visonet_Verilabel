@@ -7,14 +7,23 @@ Provides clean transactional operations, data persistence, and traceability quer
 import json
 import logging
 import hashlib
+import hmac
+import os
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
-from sqlalchemy import create_engine, desc, func
+from sqlalchemy import create_engine, desc, func, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker, Session
 
-from verilabel.config import DATABASE_PATH
+from verilabel.config import (
+    DATABASE_PATH,
+    get_database_url,
+    is_render_environment,
+    normalize_database_url,
+    redact_database_url,
+)
 from verilabel.database.models import (
     Base,
     ProductReference,
@@ -31,26 +40,71 @@ logger = logging.getLogger("VeriLabel.Database")
 
 
 class DatabaseManager:
-    """Manages SQLite connections, migrations, and audit transactions."""
+    """Manages PostgreSQL and SQLite connections, schema setup, and audit transactions."""
 
-    def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = Path(db_path) if db_path else DATABASE_PATH
-        self.db_url = f"sqlite:///{self.db_path}"
-        self.engine = create_engine(
-            self.db_url,
-            connect_args={"check_same_thread": False},
-            echo=False
-        )
+    def __init__(self, db_path: Optional[Path] = None, db_url: Optional[str] = None):
+        explicit_url = normalize_database_url(db_url or "")
+        env_url = get_database_url()
+
+        if explicit_url:
+            self.db_url = explicit_url
+            self.db_path = None
+        elif db_path is not None:
+            self.db_path = Path(db_path)
+            self.db_url = f"sqlite:///{self.db_path}"
+        elif env_url:
+            self.db_url = env_url
+            self.db_path = None
+        else:
+            allow_sqlite = os.environ.get("ALLOW_SQLITE_FALLBACK", "").strip().lower() in ("1", "true", "yes")
+            if is_render_environment() and not allow_sqlite:
+                raise DatabaseError(
+                    "DATABASE_URL environment variable is not set on Render. "
+                    "Attach a PostgreSQL database and set DATABASE_URL so user accounts persist across restarts."
+                )
+            self.db_path = DATABASE_PATH
+            self.db_url = f"sqlite:///{self.db_path}"
+
+        self.is_sqlite = self.db_url.startswith("sqlite")
+        self.backend_name = "sqlite" if self.is_sqlite else "postgresql"
+
+        if self.is_sqlite:
+            self.engine = create_engine(
+                self.db_url,
+                connect_args={"check_same_thread": False},
+                echo=False,
+            )
+        else:
+            self.engine = create_engine(
+                self.db_url,
+                pool_pre_ping=True,
+                pool_recycle=300,
+                pool_size=int(os.environ.get("DB_POOL_SIZE", "5")),
+                max_overflow=int(os.environ.get("DB_MAX_OVERFLOW", "10")),
+                echo=False,
+            )
+
         self.SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
         self.create_tables()
 
     def create_tables(self):
-        """Creates database schema if not present."""
+        """Creates database schema tables automatically if not already present."""
         try:
             Base.metadata.create_all(bind=self.engine)
-            logger.info(f"Database schema initialized at {self.db_path}")
+            logger.info(
+                f"Database schema initialized ({self.backend_name}): {redact_database_url(self.db_url)}"
+            )
         except Exception as e:
             raise DatabaseError(f"Failed to initialize database tables: {e}") from e
+
+    def check_connection(self) -> Dict[str, Any]:
+        """Verifies live database connectivity cleanly (safe for health checks)."""
+        session = self.get_session()
+        try:
+            session.execute(text("SELECT 1"))
+            return {"connected": True, "backend": self.backend_name}
+        finally:
+            session.close()
 
     def get_session(self) -> Session:
         """Returns a new database session."""
@@ -281,46 +335,48 @@ class DatabaseManager:
 
     @staticmethod
     def _hash_password(password: str) -> str:
-        """Computes a SHA-256 hash with a fixed salt for prototype demo accounts."""
-        salt = "verilabel_2026_brahmastra_salt"
-        return hashlib.sha256(f"{salt}{password}".encode("utf-8")).hexdigest()
+        """Hashes a password using per-user salted PBKDF2-HMAC-SHA256."""
+        iterations = 310_000
+        salt = secrets.token_hex(16)
+        derived = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt.encode("ascii"),
+            iterations,
+        ).hex()
+        return f"pbkdf2_sha256${iterations}${salt}${derived}"
+
+    @staticmethod
+    def _is_legacy_hash(stored_hash: str) -> bool:
+        """Returns True for legacy static-salted SHA-256 hashes requiring rehash on login."""
+        return bool(stored_hash) and not stored_hash.startswith("pbkdf2_sha256$")
+
+    @staticmethod
+    def _verify_password(password: str, stored_hash: str) -> bool:
+        """Verifies PBKDF2-HMAC-SHA256 hashes and legacy SHA-256 hashes in constant time."""
+        if not stored_hash or not password:
+            return False
+        if stored_hash.startswith("pbkdf2_sha256$"):
+            try:
+                _, iter_str, salt, expected_hex = stored_hash.split("$", 3)
+                iterations = int(iter_str)
+                derived = hashlib.pbkdf2_hmac(
+                    "sha256",
+                    password.encode("utf-8"),
+                    salt.encode("ascii"),
+                    iterations,
+                ).hex()
+                return hmac.compare_digest(derived, expected_hex)
+            except Exception:
+                return False
+
+        legacy_salt = "verilabel_2026_brahmastra_salt"
+        legacy_digest = hashlib.sha256(f"{legacy_salt}{password}".encode("utf-8")).hexdigest()
+        return hmac.compare_digest(legacy_digest, stored_hash)
 
     def seed_default_users(self):
-        """Seeds default auditor and inspector accounts for seamless demo login."""
-        session = self.get_session()
-        try:
-            if session.query(User).count() == 0:
-                default_users = [
-                    User(
-                        email="sarah.jenkins@brahmastra.medtech",
-                        name="Dr. Sarah Jenkins",
-                        role="Lead Regulatory Auditor",
-                        organization="Brahmastra MedTech Corp.",
-                        password_hash=self._hash_password("Auditor@2026")
-                    ),
-                    User(
-                        email="alex.chen@gitam.edu",
-                        name="Alex Chen",
-                        role="QA Inspection Specialist",
-                        organization="GITAM Bengaluru Medical AI Lab",
-                        password_hash=self._hash_password("Auditor@2026")
-                    ),
-                    User(
-                        email="marcus.vance@fda-review.org",
-                        name="Marcus Vance",
-                        role="Senior Compliance Officer",
-                        organization="Global Health Regulatory Standards Board",
-                        password_hash=self._hash_password("Auditor@2026")
-                    )
-                ]
-                session.add_all(default_users)
-                session.commit()
-                logger.info("Seeded default demo auditor accounts.")
-        except Exception as e:
-            session.rollback()
-            logger.error(f"Error seeding default users: {e}")
-        finally:
-            session.close()
+        """Disabled: never create default user accounts with hardcoded passwords."""
+        logger.info("Automatic seeding of default users with hardcoded passwords is disabled.")
 
     @staticmethod
     def _serialize_user(user: User, auth_provider: Optional[str] = None) -> Dict[str, Any]:
@@ -356,12 +412,31 @@ class DatabaseManager:
         password: str = "",
         username: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Creates a new user account with username (>=3 chars) and password (>=6 chars)."""
+        """Creates a new user account with username/email (>=3 chars) and password (>=6 chars)."""
+        clean_email = (email or "").strip().lower()
         clean_username = (username or name or "").strip()
+        if not clean_username and clean_email:
+            clean_username = clean_email
+
         if len(clean_username) < 3:
             raise ValueError("Username / Email must be at least 3 characters.")
+        if len(clean_username) > 128:
+            raise ValueError("Username / Email must be 128 characters or fewer.")
         if len(password or "") < 6:
             raise ValueError("Password must be at least 6 characters.")
+        if len(password or "") > 256:
+            raise ValueError("Password must be 256 characters or fewer.")
+
+        if clean_email:
+            local_part, sep, domain_part = clean_email.partition("@")
+            if not sep or not local_part or "." not in domain_part or " " in clean_email or len(clean_email) > 255:
+                raise ValueError("Please enter a valid email address.")
+        elif " " not in clean_username and "@" in clean_username:
+            local_part, _, domain_part = clean_username.partition("@")
+            if local_part and "." in domain_part:
+                clean_email = clean_username.lower()
+                if len(clean_email) > 255:
+                    raise ValueError("Email address must be 255 characters or fewer.")
 
         session = self.get_session()
         try:
@@ -375,30 +450,33 @@ class DatabaseManager:
 
             existing_ident_email = (
                 session.query(User)
-                .filter(User.email == clean_username.lower())
+                .filter(func.lower(User.email) == clean_username.lower())
                 .first()
             )
             if existing_ident_email:
                 raise ValueError("An account with this username or email already exists.")
 
-            clean_email = (email or "").strip().lower()
-            if not clean_email and " " not in clean_username and "@" in clean_username:
-                local_part, _, domain_part = clean_username.partition("@")
-                if local_part and "." in domain_part:
-                    clean_email = clean_username.lower()
             if clean_email:
-                existing_email = session.query(User).filter(User.email == clean_email).first()
+                existing_email = (
+                    session.query(User)
+                    .filter(
+                        (func.lower(User.email) == clean_email)
+                        | (func.lower(User.name) == clean_email)
+                    )
+                    .first()
+                )
                 if existing_email:
-                    raise ValueError("An auditor account with this email address already exists.")
+                    raise ValueError("An account with this email address already exists.")
                 stored_email = clean_email
             else:
                 slug = "".join(
                     ch if (ch.isalnum() or ch in "._-") else "_"
                     for ch in clean_username.lower()
                 ).strip("_") or "user"
-                candidate_email = f"{slug}@local.verilabel"
-                while session.query(User).filter(User.email == candidate_email).first():
-                    candidate_email = f"{slug}_{secrets.token_hex(3)}@local.verilabel"
+                candidate_email = f"{slug}@local.verilabel"[:255]
+                while session.query(User).filter(func.lower(User.email) == candidate_email).first():
+                    suffix = secrets.token_hex(3)
+                    candidate_email = f"{slug[:220]}_{suffix}@local.verilabel"
                 stored_email = candidate_email
 
             user = User(
@@ -412,6 +490,9 @@ class DatabaseManager:
             session.commit()
             session.refresh(user)
             return self._serialize_user(user)
+        except IntegrityError:
+            session.rollback()
+            raise ValueError("An account with this username or email already exists.")
         except Exception:
             session.rollback()
             raise
@@ -424,33 +505,44 @@ class DatabaseManager:
         if not ident or not password:
             return None
         ident_lower = ident.lower()
-        target_hash = self._hash_password(password)
         session = self.get_session()
         try:
-            user = session.query(User).filter(User.email == ident_lower).first()
-            if user and user.password_hash == target_hash:
-                return self._serialize_user(user)
-
-            candidates = session.query(User).filter(func.lower(User.name) == ident_lower).all()
+            candidates = (
+                session.query(User)
+                .filter(
+                    (func.lower(User.email) == ident_lower)
+                    | (func.lower(User.name) == ident_lower)
+                )
+                .all()
+            )
             for cand in candidates:
-                if cand.password_hash == target_hash:
+                if self._verify_password(password, cand.password_hash):
+                    if self._is_legacy_hash(cand.password_hash):
+                        try:
+                            cand.password_hash = self._hash_password(password)
+                            session.commit()
+                            session.refresh(cand)
+                        except Exception:
+                            session.rollback()
                     return self._serialize_user(cand)
             return None
         finally:
             session.close()
 
     def reset_user_password(self, identifier: str, new_password: str) -> Optional[Dict[str, Any]]:
-        """Resets the password hash in SQLite for an existing user found by username or email."""
+        """Resets the password hash in database for an existing user found by username or email."""
         ident = (identifier or "").strip()
         if not ident:
             raise ValueError("Username is required.")
         if len(new_password or "") < 6:
             raise ValueError("New password must be at least 6 characters.")
+        if len(new_password or "") > 256:
+            raise ValueError("New password must be 256 characters or fewer.")
 
         ident_lower = ident.lower()
         session = self.get_session()
         try:
-            user = session.query(User).filter(User.email == ident_lower).first()
+            user = session.query(User).filter(func.lower(User.email) == ident_lower).first()
             if not user:
                 user = session.query(User).filter(func.lower(User.name) == ident_lower).first()
             if not user:

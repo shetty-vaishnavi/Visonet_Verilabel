@@ -1,11 +1,11 @@
-﻿# VeriLabel AI — Production Requirements
+# VeriLabel AI — Production Requirements
 # Team: Brahmastra | GITAM University
 
 # Web Framework
 fastapi>=0.100.0
 uvicorn[standard]>=0.22.0
 python-multipart>=0.0.6
-jinja2>=3.1.0
+Jinja2>=3.1.2
 aiofiles>=23.0.0
 
 # Image Processing & Computer Vision
@@ -13,12 +13,14 @@ opencv-python-headless>=4.8.0
 numpy>=1.24.0
 Pillow>=9.5.0
 
-# PDF Support
+# PDF & Barcode Support
 PyMuPDF>=1.23.0
+pyzbar>=0.1.9
 
-# Data & Database
+# Data & Persistent PostgreSQL Database
 pandas>=2.0.0
 SQLAlchemy>=2.0.0
+psycopg[binary]>=3.2.0
 pydantic>=2.0.0
 
 # Utilities

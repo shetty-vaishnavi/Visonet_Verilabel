@@ -1,9 +1,7 @@
-﻿# VeriLabel AI — Git Ignore File
+# VeriLabel AI — Git Ignore File
 # Team: Brahmastra | GITAM (Deemed to be University), Bengaluru
 
-# ===========================
 # Python
-# ===========================
 __pycache__/
 *.py[cod]
 *.class
@@ -24,34 +22,29 @@ share/python-wheels/
 *.whl
 pip-wheel-metadata/
 
-# ===========================
-# Virtual Environments
-# ===========================
+# Virtual Environments & Env Secrets
 .venv/
 venv/
 env/
 ENV/
 .env
+.env.*
+*.session_secret
 
-# ===========================
-# Database files (SQLite)
-# ===========================
+# Database files (local SQLite dev only)
 *.db
 *.sqlite
 *.sqlite3
 
-# ===========================
-# Output / Generated files
-# ===========================
+# Output / Generated / Archive files
 ocr_output/
 test_ocr_output/
 cv_output/
 batch_results.json
 ocr_result.json
+verilabel_ai_project/verilabel_ai/verilabel_app/sample_data/download_pack/*.zip
 
-# ===========================
 # Pytest / Testing Cache
-# ===========================
 .pytest_cache/
 .tox/
 .nox/
@@ -64,9 +57,7 @@ coverage.xml
 *.cover
 .hypothesis/
 
-# ===========================
 # IDE / Editor Settings
-# ===========================
 .idea/
 .vscode/
 *.swp
@@ -75,18 +66,12 @@ coverage.xml
 .DS_Store
 Thumbs.db
 
-# ===========================
 # Logs
-# ===========================
 *.log
 logs/
 
-# ===========================
-# Uploads (user-uploaded label files, transient)
-# ===========================
+# Runtime Uploads (user-uploaded label files, transient)
 uploads/
 
-# ===========================
 # OS-specific
-# ===========================
 desktop.ini
